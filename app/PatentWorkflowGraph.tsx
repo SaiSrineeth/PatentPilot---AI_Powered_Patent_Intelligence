@@ -1,10 +1,9 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useMemo } from "react";
 import ReactFlow, {
   Background,
   Controls,
-  Edge,
   Handle,
   MarkerType,
   MiniMap,
@@ -13,9 +12,6 @@ import ReactFlow, {
 } from "reactflow";
 import "reactflow/dist/style.css";
 import {
-  FlaskConical,
-  Target,
-  ShieldAlert,
   Sparkles,
   ExternalLink,
   GitFork,
@@ -23,7 +19,6 @@ import {
   Info,
   Building,
   ArrowRight,
-  RefreshCw,
   X,
   Maximize2,
   Lock,
@@ -505,7 +500,6 @@ export default function PatentWorkflowGraph({
 
               <div className="space-y-2 max-h-[200px] overflow-y-auto pr-1">
                 {patentNodesList.map((pNode) => {
-                  const parsed = parsePatentDetails(pNode.data);
                   const score = pNode.data.relevanceScore ?? 80;
 
                   return (

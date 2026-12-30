@@ -1,3 +1,199 @@
+export interface SmilesValidationResult {
+  valid: boolean;
+  error?: string;
+}
+
+export const EXAMPLE_SMILES = [
+  { name: "Aspirin", smiles: "CC(=O)Oc1ccccc1C(=O)O" },
+  { name: "Caffeine", smiles: "Cn1cnc2c1c(=O)n(C)c(=O)n2C" },
+  { name: "Ethanol", smiles: "CCO" },
+] as const;
+
+const BRACKET_ELEMENTS = new Set([
+  "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
+  "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+  "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+  "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
+  "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
+  "Sb", "Te", "I", "Xe", "Cs", "Ba", "Pt", "Au", "Hg", "Pb",
+  "Bi", "b", "c", "n", "o", "p", "s", "se", "as", "*",
+]);
+
+const BOND_CHARS = new Set(["-", "=", "#", "$", ":", "/", "\\", "."]);
+
+/**
+ * Structural SMILES tokenizer and syntax validator.
+ * Checks empty/whitespace input, atom tokens, bracket expressions,
+ * branch parentheses, bond placement, and ring closure pairing.
+ */
+export function validateSmiles(raw: string): SmilesValidationResult {
+  if (!raw || !raw.trim()) {
+    return { valid: false, error: "Please enter a SMILES string." };
+  }
+
+  const trimmed = raw.trim();
+  if (/\s/.test(trimmed)) {
+    return {
+      valid: false,
+      error: "SMILES string cannot contain spaces or line breaks.",
+    };
+  }
+
+  let atomCount = 0;
+  let lastToken: "start" | "atom" | "bond" | "open" | "close" | "ring" = "start";
+  const branchStack: number[] = [];
+  const openRings = new Map<string, number>();
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+
+    // Bracket atom: [...]
+    if (ch === "[") {
+      const end = trimmed.indexOf("]", i + 1);
+      if (end === -1) {
+        return { valid: false, error: `Unclosed bracket "[" at position ${i + 1}.` };
+      }
+      const inside = trimmed.slice(i + 1, end);
+      if (!inside) {
+        return { valid: false, error: `Empty bracket atom "[]" at position ${i + 1}.` };
+      }
+      const elemMatch = inside.match(/^\d*([A-Z][a-z]?|[bcnops\*]|se|as)/);
+      if (!elemMatch || !BRACKET_ELEMENTS.has(elemMatch[1])) {
+        return {
+          valid: false,
+          error: `Invalid atom expression "[${inside}]" at position ${i + 1}.`,
+        };
+      }
+      if (!/^\d*([A-Z][a-z]?|[bcnops\*]|se|as)(@{1,2})?(H\d*)?([+-]\d*|[+-]+)?(:\d+)?$/.test(inside)) {
+        return {
+          valid: false,
+          error: `Invalid syntax inside bracket atom "[${inside}]" at position ${i + 1}.`,
+        };
+      }
+      atomCount++;
+      lastToken = "atom";
+      i = end;
+      continue;
+    }
+
+    if (ch === "]") {
+      return { valid: false, error: `Unexpected closing bracket "]" at position ${i + 1}.` };
+    }
+
+    // Branches: ( ... )
+    if (ch === "(") {
+      if (lastToken === "start" || lastToken === "open" || lastToken === "bond") {
+        return {
+          valid: false,
+          error: `Invalid branch start "(" at position ${i + 1}. A branch must follow an atom.`,
+        };
+      }
+      branchStack.push(atomCount);
+      lastToken = "open";
+      continue;
+    }
+
+    if (ch === ")") {
+      if (branchStack.length === 0) {
+        return { valid: false, error: `Unmatched closing parenthesis ")" at position ${i + 1}.` };
+      }
+      const atomsBeforeBranch = branchStack.pop()!;
+      if (atomCount === atomsBeforeBranch || lastToken === "bond" || lastToken === "open") {
+        return {
+          valid: false,
+          error: `Empty or incomplete branch before ")" at position ${i + 1}.`,
+        };
+      }
+      lastToken = "close";
+      continue;
+    }
+
+    // Bonds
+    if (BOND_CHARS.has(ch)) {
+      if (ch === ".") {
+        if (lastToken === "start" || lastToken === "open" || lastToken === "bond") {
+          return { valid: false, error: `Misplaced fragment separator "." at position ${i + 1}.` };
+        }
+      } else if (lastToken === "start" || lastToken === "bond") {
+        return { valid: false, error: `Unexpected bond "${ch}" at position ${i + 1}.` };
+      }
+      lastToken = "bond";
+      continue;
+    }
+
+    // Ring closures: 0-9 or %10-%99
+    if (ch === "%") {
+      const digits = trimmed.slice(i + 1, i + 3);
+      if (!/^\d{2}$/.test(digits)) {
+        return {
+          valid: false,
+          error: `Invalid two-digit ring closure at position ${i + 1}. Expected %10-%99.`,
+        };
+      }
+      if (lastToken === "start" || lastToken === "open" || lastToken === "bond") {
+        return { valid: false, error: `Ring closure "%${digits}" must follow an atom.` };
+      }
+      openRings.set(digits, (openRings.get(digits) ?? 0) + 1);
+      lastToken = "ring";
+      i += 2;
+      continue;
+    }
+
+    if (ch >= "0" && ch <= "9") {
+      if (lastToken === "start" || lastToken === "open") {
+        return { valid: false, error: `Ring closure "${ch}" at position ${i + 1} must follow an atom.` };
+      }
+      openRings.set(ch, (openRings.get(ch) ?? 0) + 1);
+      lastToken = "ring";
+      continue;
+    }
+
+    // Two-letter organic halogens: Cl, Br
+    const two = trimmed.slice(i, i + 2);
+    if (two === "Cl" || two === "Br") {
+      atomCount++;
+      lastToken = "atom";
+      i += 1;
+      continue;
+    }
+
+    // Single-letter organic & aromatic subset atoms + wildcard
+    if ("BCNOPSFIbcnops*".includes(ch)) {
+      atomCount++;
+      lastToken = "atom";
+      continue;
+    }
+
+    return {
+      valid: false,
+      error: `Invalid character "${ch}" at position ${i + 1}.`,
+    };
+  }
+
+  if (atomCount === 0) {
+    return { valid: false, error: "SMILES string must contain at least one atom." };
+  }
+
+  if (branchStack.length > 0) {
+    return { valid: false, error: "Unclosed branch parenthesis \"(\" in SMILES string." };
+  }
+
+  if (lastToken === "bond") {
+    return { valid: false, error: "SMILES string cannot end with a bond symbol." };
+  }
+
+  for (const [ring, count] of openRings.entries()) {
+    if (count % 2 !== 0) {
+      return {
+        valid: false,
+        error: `Unclosed ring number "${ring}" in SMILES string.`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
 export interface ElementContribution {
   symbol: string;
   count: number;

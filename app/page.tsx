@@ -1,9 +1,21 @@
 "use client";
 
 import { getGooglePatentUrl } from "@/lib/utils";
+import { EXAMPLE_SMILES, validateSmiles } from "@/lib/chemistry";
 import NextLink from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  FileDown,
+  FlaskConical,
+  Loader2,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
+import type { Compound } from "@/types/compound";
 import PatentWorkflowGraph from "./PatentWorkflowGraph";
+import { Toast, type ToastMessage } from "./components/Toast";
 import { supabase } from "@/lib/supabase";
 
 // ─── THEME ───────────────────────────────────────────────────────────────────
@@ -261,16 +273,6 @@ async function downloadPatentReport(compound: any, patents: any[], report: any) 
   URL.revokeObjectURL(url);
 }
 
-// ─── INTERFACES ───────────────────────────────────────────────────────────────
-
-interface Compound {
-  cid: number;
-  name: string;
-  molecularFormula: string;
-  canonicalSmiles: string;
-  synonyms: string[];
-}
-
 // ─── MAIN PAGE ────────────────────────────────────────────────────────────────
 
 export default function Home() {
@@ -289,6 +291,9 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
   const [error, setError] = useState("");
+  const [smilesError, setSmilesError] = useState("");
+  const [errorKind, setErrorKind] = useState<"validation" | "network" | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
   const [activeSection, setActiveSection] = useState("");
   const [loadingStep, setLoadingStep] = useState(0);
   const [userEmail, setUserEmail] = useState<string | null>(null);
@@ -306,13 +311,17 @@ export default function Home() {
 
   // Auth state
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setUserEmail(session?.user?.email ?? null);
-    });
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUserEmail(session?.user?.email ?? null);
-    });
-    return () => subscription.unsubscribe();
+    try {
+      supabase.auth.getSession().then(({ data: { session } }) => {
+        setUserEmail(session?.user?.email ?? null);
+      });
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+        setUserEmail(session?.user?.email ?? null);
+      });
+      return () => subscription.unsubscribe();
+    } catch {
+      // Supabase env vars not configured; keep user signed out without crashing the page
+    }
   }, []);
 
   useEffect(() => {
@@ -344,38 +353,128 @@ export default function Home() {
     manualScrollTimeoutRef.current = setTimeout(() => { manualScrollRef.current = false; }, 800);
   }
 
+  function handleSmilesChange(value: string) {
+    setSmiles(value);
+    if (smilesError) setSmilesError("");
+    if (errorKind === "validation" && error) {
+      setError("");
+      setErrorKind(null);
+    }
+  }
+
+  function handleSelectExample(exampleSmiles: string) {
+    setSmiles(exampleSmiles);
+    setSmilesError("");
+    setError("");
+    setErrorKind(null);
+    document.getElementById("smiles-input")?.focus();
+  }
+
   async function analyze() {
-    if (!smiles.trim()) { setError("Please enter a SMILES string."); return; }
-    if (!description.trim()) { setError("Please enter a description for the molecule."); return; }
-    setLoading(true); setError(""); setCompound(null); setPreviousAnalysis(null); setLoadingStep(0);
+    const validation = validateSmiles(smiles);
+    if (!validation.valid) {
+      setSmilesError(validation.error || "Invalid SMILES string.");
+      setError("");
+      setErrorKind("validation");
+      document.getElementById("smiles-input")?.focus();
+      return;
+    }
+
+    if (!description.trim()) {
+      setSmilesError("");
+      setError("Please enter a description for the molecule.");
+      setErrorKind("validation");
+      document.getElementById("description-input")?.focus();
+      return;
+    }
+
+    setSmilesError("");
+    setLoading(true);
+    setError("");
+    setErrorKind(null);
+    setCompound(null);
+    setPreviousAnalysis(null);
+    setLoadingStep(0);
+
     try {
+      const cleanSmiles = smiles.trim();
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles, target, disease, description }),
+        body: JSON.stringify({ smiles: cleanSmiles, target: target.trim(), disease: disease.trim(), description: description.trim() }),
       });
+
+      const contentType = res.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        setErrorKind("network");
+        throw new Error(
+          res.ok
+            ? "Unexpected response from server. Please try again."
+            : `Server error (HTTP ${res.status}). The analysis service is currently unavailable.`
+        );
+      }
+
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Something went wrong.");
+      if (!res.ok) {
+        const msg = String(data?.error || "Something went wrong.");
+        const isChemicalError =
+          res.status === 400 ||
+          /compound not found|invalid smiles|not recognized by pubchem|empty smiles/i.test(msg);
+        setErrorKind(isChemicalError ? "validation" : "network");
+        if (isChemicalError) setSmilesError(msg);
+        throw new Error(msg);
+      }
+
       setCompound(data.compound);
       setPatents(data.patents || []);
       setReport(data.report);
       setGraph(data.graph || { nodes: [], edges: [] });
-      const prev = await fetch(`/api/history/check?smiles=${encodeURIComponent(smiles)}&target=${encodeURIComponent(target)}&disease=${encodeURIComponent(disease)}`);
-      const prevData = await prev.json();
-      setPreviousAnalysis(prevData.exists ? prevData : null);
+
+      try {
+        const prev = await fetch(
+          `/api/history/check?smiles=${encodeURIComponent(cleanSmiles)}&target=${encodeURIComponent(target.trim())}&disease=${encodeURIComponent(disease.trim())}`
+        );
+        if (prev.ok) {
+          const prevData = await prev.json();
+          setPreviousAnalysis(prevData.exists ? prevData : null);
+        }
+      } catch {
+        // Non-blocking history lookup failure
+      }
     } catch (err: any) {
-      setError(err.message);
+      if (err instanceof TypeError && /fetch/i.test(err.message)) {
+        setErrorKind("network");
+        setError("Network error: unable to reach the server. Check your connection and try again.");
+      } else {
+        setError(err?.message || "Something went wrong. Please try again.");
+      }
     } finally {
       setLoading(false);
     }
   }
 
   async function handleDownloadPDF() {
-    if (!compound || !report) return;
+    if (!compound || !report || pdfLoading) return;
     setPdfLoading(true);
-    try { await downloadPatentReport(compound, patents, report); }
-    catch (e) { console.error("PDF error:", e); }
-    finally { setPdfLoading(false); }
+    try {
+      await downloadPatentReport(compound, patents, report);
+      setToast({
+        id: Date.now(),
+        variant: "success",
+        title: "PDF download started",
+        description: `Patentability report for ${compound.name || "compound"} is ready.`,
+      });
+    } catch (err: any) {
+      console.error("PDF error:", err);
+      setToast({
+        id: Date.now(),
+        variant: "error",
+        title: "Failed to generate PDF report",
+        description: err?.message || "An unexpected error occurred while creating the PDF. Please try again.",
+      });
+    } finally {
+      setPdfLoading(false);
+    }
   }
 
   const inputStyle: React.CSSProperties = {
@@ -464,25 +563,124 @@ export default function Home() {
               </div>
               <div className="p-6 sm:p-8 space-y-5">
 
-                <div>
-                  <label className="block text-xs font-semibold mb-2" style={{ color: tk.textSub }}>
-                    SMILES String <span style={{ color: tk.accent }}>*</span>
-                  </label>
-                  <input
-                    id="smiles-input"
-                    type="text"
-                    value={smiles}
-                    onChange={(e) => setSmiles(e.target.value)}
-                    placeholder="e.g. CC(=O)Nc1ccc(O)cc1"
-                    style={{ ...inputStyle, fontFamily: "monospace", color: tk.accent }}
-                    onFocus={(e) => { e.currentTarget.style.borderColor = tk.borderFocus; e.currentTarget.style.boxShadow = "0 0 0 3px rgba(6,182,212,0.07)"; }}
-                    onBlur={(e) => { e.currentTarget.style.borderColor = tk.borderInput; e.currentTarget.style.boxShadow = "none"; }}
-                  />
+                <div
+                  className="rounded-xl p-4 sm:p-5 transition-colors duration-200"
+                  style={{
+                    background: theme === "dark" ? "rgba(5,13,26,0.45)" : "rgba(241,245,249,0.7)",
+                    border: `1px solid ${smilesError ? "rgba(239,68,68,0.45)" : tk.border}`,
+                  }}
+                >
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="smiles-input"
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide"
+                      style={{ color: tk.textSub }}
+                    >
+                      <FlaskConical className="h-3.5 w-3.5" style={{ color: tk.accent }} aria-hidden="true" />
+                      SMILES String <span style={{ color: tk.accent }} aria-hidden="true">*</span>
+                    </label>
+                    <span className="text-[11px]" style={{ color: tk.textMuted }}>
+                      Canonical or isomeric notation
+                    </span>
+                  </div>
+
+                  <div className="relative">
+                    <input
+                      id="smiles-input"
+                      type="text"
+                      value={smiles}
+                      onChange={(e) => handleSmilesChange(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !loading) {
+                          e.preventDefault();
+                          analyze();
+                        }
+                      }}
+                      placeholder="e.g. CC(=O)Oc1ccccc1C(=O)O"
+                      disabled={loading}
+                      aria-invalid={Boolean(smilesError)}
+                      aria-describedby={smilesError ? "smiles-error" : "smiles-help"}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="transition-all duration-200 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                      style={{
+                        ...inputStyle,
+                        fontFamily: "monospace",
+                        color: tk.accent,
+                        paddingRight: smiles ? "2.75rem" : "1rem",
+                        borderColor: smilesError ? "rgba(239,68,68,0.65)" : tk.borderInput,
+                      }}
+                      onFocus={(e) => {
+                        e.currentTarget.style.borderColor = smilesError ? "rgba(239,68,68,0.85)" : tk.borderFocus;
+                        e.currentTarget.style.boxShadow = smilesError
+                          ? "0 0 0 3px rgba(239,68,68,0.12)"
+                          : "0 0 0 3px rgba(6,182,212,0.1)";
+                      }}
+                      onBlur={(e) => {
+                        e.currentTarget.style.borderColor = smilesError ? "rgba(239,68,68,0.65)" : tk.borderInput;
+                        e.currentTarget.style.boxShadow = "none";
+                      }}
+                    />
+                    {smiles && !loading && (
+                      <button
+                        type="button"
+                        onClick={() => handleSmilesChange("")}
+                        aria-label="Clear SMILES input"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 transition-colors hover:bg-cyan-500/15 focus-visible:outline-2 focus-visible:outline-cyan-400"
+                        style={{ color: tk.textMuted }}
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+
+                  {smilesError ? (
+                    <p
+                      id="smiles-error"
+                      role="alert"
+                      className="mt-2.5 flex items-start gap-1.5 text-xs font-medium leading-snug"
+                      style={{ color: "#f87171" }}
+                    >
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{smilesError}</span>
+                    </p>
+                  ) : (
+                    <p id="smiles-help" className="mt-2 text-[11px]" style={{ color: tk.textMuted }}>
+                      Validated client-side for syntax, brackets, branches, bonds, and ring closures before submitting.
+                    </p>
+                  )}
+
+                  <div className="mt-3.5 flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium" style={{ color: tk.textMuted }}>
+                      <Sparkles className="h-3 w-3" style={{ color: tk.accent }} aria-hidden="true" />
+                      Try an example:
+                    </span>
+                    {EXAMPLE_SMILES.map((example) => {
+                      const isActive = smiles.trim() === example.smiles;
+                      return (
+                        <button
+                          key={example.name}
+                          type="button"
+                          disabled={loading}
+                          onClick={() => handleSelectExample(example.smiles)}
+                          className="rounded-full px-3 py-1 text-xs font-medium transition-all duration-150 hover:scale-[1.03] focus-visible:outline-2 focus-visible:outline-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+                          style={{
+                            background: isActive ? "rgba(6,182,212,0.18)" : tk.accentBg,
+                            color: isActive ? tk.accent : tk.textSub,
+                            border: `1px solid ${isActive ? tk.borderFocus : tk.border}`,
+                          }}
+                          title={example.smiles}
+                        >
+                          {example.name}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                   <div>
-                    <label className="block text-xs font-semibold mb-2" style={{ color: tk.textSub }}>
+                    <label htmlFor="target-input" className="block text-xs font-semibold mb-2" style={{ color: tk.textSub }}>
                       Biological Target <span style={{ color: tk.textMuted }}>(optional)</span>
                     </label>
                     <input
@@ -490,14 +688,16 @@ export default function Home() {
                       type="text"
                       value={target}
                       onChange={(e) => setTarget(e.target.value)}
+                      disabled={loading}
                       placeholder="e.g. COX-1, EGFR, ACE2"
+                      className="transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-60"
                       style={inputStyle}
-                      onFocus={(e) => { e.currentTarget.style.borderColor = tk.borderFocus; e.currentTarget.style.boxShadow = "0 0 0 3px rgba(6,182,212,0.07)"; }}
+                      onFocus={(e) => { e.currentTarget.style.borderColor = tk.borderFocus; e.currentTarget.style.boxShadow = "0 0 0 3px rgba(6,182,212,0.1)"; }}
                       onBlur={(e) => { e.currentTarget.style.borderColor = tk.borderInput; e.currentTarget.style.boxShadow = "none"; }}
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold mb-2" style={{ color: tk.textSub }}>
+                    <label htmlFor="disease-input" className="block text-xs font-semibold mb-2" style={{ color: tk.textSub }}>
                       Disease / Indication <span style={{ color: tk.textMuted }}>(optional)</span>
                     </label>
                     <input
@@ -505,33 +705,47 @@ export default function Home() {
                       type="text"
                       value={disease}
                       onChange={(e) => setDisease(e.target.value)}
+                      disabled={loading}
                       placeholder="e.g. Alzheimer's Disease"
+                      className="transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-60"
                       style={inputStyle}
-                      onFocus={(e) => { e.currentTarget.style.borderColor = tk.borderFocus; e.currentTarget.style.boxShadow = "0 0 0 3px rgba(6,182,212,0.07)"; }}
+                      onFocus={(e) => { e.currentTarget.style.borderColor = tk.borderFocus; e.currentTarget.style.boxShadow = "0 0 0 3px rgba(6,182,212,0.1)"; }}
                       onBlur={(e) => { e.currentTarget.style.borderColor = tk.borderInput; e.currentTarget.style.boxShadow = "none"; }}
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold mb-2" style={{ color: tk.textSub }}>
-                    Molecule Description & Context <span style={{ color: tk.accent }}>*</span>
+                  <label htmlFor="description-input" className="block text-xs font-semibold mb-2" style={{ color: tk.textSub }}>
+                    Molecule Description & Context <span style={{ color: tk.accent }} aria-hidden="true">*</span>
                   </label>
                   <textarea
                     id="description-input"
                     value={description}
-                    onChange={(e) => setDescription(e.target.value)}
+                    onChange={(e) => {
+                      setDescription(e.target.value);
+                      if (errorKind === "validation" && error) {
+                        setError("");
+                        setErrorKind(null);
+                      }
+                    }}
+                    disabled={loading}
                     rows={3}
                     placeholder="Describe the molecule's mechanism of action, structural modifications, therapeutic use, or any other context that will help the AI find the most relevant patents..."
+                    className="transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-60"
                     style={{ ...inputStyle, resize: "none" } as React.CSSProperties}
-                    onFocus={(e) => { e.currentTarget.style.borderColor = tk.borderFocus; e.currentTarget.style.boxShadow = "0 0 0 3px rgba(6,182,212,0.07)"; }}
+                    onFocus={(e) => { e.currentTarget.style.borderColor = tk.borderFocus; e.currentTarget.style.boxShadow = "0 0 0 3px rgba(6,182,212,0.1)"; }}
                     onBlur={(e) => { e.currentTarget.style.borderColor = tk.borderInput; e.currentTarget.style.boxShadow = "none"; }}
                   />
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <button onClick={analyze} disabled={loading}
-                    className="flex items-center gap-2 rounded-xl px-7 py-3 text-sm font-bold transition-all"
+                  <button
+                    type="button"
+                    onClick={analyze}
+                    disabled={loading}
+                    aria-busy={loading}
+                    className="flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl px-7 py-3 text-sm font-bold transition-all duration-200 hover:brightness-110 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400 disabled:hover:brightness-100 disabled:active:scale-100"
                     style={{
                       background: loading ? "rgba(6,182,212,0.2)" : "linear-gradient(135deg, #06b6d4, #0ea5e9)",
                       color: loading ? tk.textMuted : "#050d1a",
@@ -539,11 +753,22 @@ export default function Home() {
                       cursor: loading ? "not-allowed" : "pointer",
                     }}>
                     {loading ? (
-                      <><span className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />Analyzing...</>
-                    ) : "Analyze Molecule"}
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        Analyzing...
+                      </>
+                    ) : (
+                      <>
+                        <Search className="h-4 w-4" aria-hidden="true" />
+                        Analyze Molecule
+                      </>
+                    )}
                   </button>
-                  <NextLink href="/drug-screening" className="flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold"
+                  <NextLink
+                    href="/drug-screening"
+                    className="flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold transition-all duration-150 hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
                     style={{ color: tk.accent, background: tk.accentBg, border: `1px solid ${tk.accentBorder}` }}>
+                    <FlaskConical className="h-4 w-4" aria-hidden="true" />
                     Drug Screening
                   </NextLink>
                 </div>
@@ -576,9 +801,21 @@ export default function Home() {
             </div>
 
             {error && (
-              <div className="mt-4 rounded-xl px-5 py-4 text-sm font-medium"
-                style={{ background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", color: "#f87171" }}>
-                {error}
+              <div
+                role="alert"
+                className="mt-4 flex items-start gap-3 rounded-xl px-5 py-4 text-sm font-medium"
+                style={{
+                  background: errorKind === "network" ? "rgba(245,158,11,0.1)" : "rgba(239,68,68,0.1)",
+                  border: `1px solid ${errorKind === "network" ? "rgba(245,158,11,0.3)" : "rgba(239,68,68,0.25)"}`,
+                  color: errorKind === "network" ? "#fbbf24" : "#f87171",
+                }}>
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-wider opacity-80">
+                    {errorKind === "network" ? "API / Network Error" : "Input Error"}
+                  </p>
+                  <p className="mt-0.5 leading-relaxed">{error}</p>
+                </div>
               </div>
             )}
 
@@ -852,18 +1089,30 @@ export default function Home() {
                         style={{ background: "rgba(245,158,11,0.12)", color: "#d97706", border: "1px solid rgba(245,158,11,0.28)" }}>
                         Score: {report.overallScore}/100
                       </span>
-                      <button onClick={handleDownloadPDF} disabled={pdfLoading}
-                        className="flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all"
+                      <button
+                        type="button"
+                        onClick={handleDownloadPDF}
+                        disabled={pdfLoading}
+                        aria-busy={pdfLoading}
+                        className="flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition-all duration-200 hover:brightness-110 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 disabled:hover:brightness-100 disabled:active:scale-100"
                         style={{
-                          background: pdfLoading ? "rgba(16,185,129,0.1)" : "linear-gradient(135deg, #10b981, #059669)",
+                          background: pdfLoading ? "rgba(16,185,129,0.12)" : "linear-gradient(135deg, #10b981, #059669)",
                           color: pdfLoading ? "#64748b" : "#ffffff",
-                          border: "1px solid rgba(16,185,129,0.3)",
+                          border: "1px solid rgba(16,185,129,0.35)",
                           cursor: pdfLoading ? "not-allowed" : "pointer",
-                          boxShadow: pdfLoading ? "none" : "0 2px 12px rgba(16,185,129,0.25)",
+                          boxShadow: pdfLoading ? "none" : "0 2px 12px rgba(16,185,129,0.28)",
                         }}>
                         {pdfLoading ? (
-                          <><span className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" />Generating...</>
-                        ) : "Download PDF"}
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            Generating PDF...
+                          </>
+                        ) : (
+                          <>
+                            <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+                            Download PDF
+                          </>
+                        )}
                       </button>
                     </div>
                   </div>
@@ -990,6 +1239,7 @@ export default function Home() {
 
         </div>
       </main>
+      <Toast toast={toast} onDismiss={() => setToast(null)} dark={theme === "dark"} />
     </>
   );
 }

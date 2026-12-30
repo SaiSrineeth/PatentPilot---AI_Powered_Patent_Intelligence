@@ -1,59 +1,48 @@
-import axios from "axios";
 import { Compound } from "@/types/compound";
 
 const BASE_URL = "https://pubchem.ncbi.nlm.nih.gov/rest/pug";
 
+async function fetchJson(url: string) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`PubChem request failed (${res.status})`);
+  return res.json();
+}
+
 export async function getCompound(smiles: string): Promise<Compound> {
   try {
-    // STEP 1: Get CID
-    const cidResponse = await axios.get(
-      `${BASE_URL}/compound/smiles/${encodeURIComponent(
-        smiles
-      )}/cids/JSON`
+    const cidData = await fetchJson(
+      `${BASE_URL}/compound/smiles/${encodeURIComponent(smiles)}/cids/JSON`
     );
+    const cid = cidData.IdentifierList.CID[0];
 
-    const cid =
-      cidResponse.data.IdentifierList.CID[0];
-
-    // STEP 2: Get Properties
-    const propertyResponse = await axios.get(
-      `${BASE_URL}/compound/cid/${cid}/property/MolecularFormula,CanonicalSMILES,IUPACName/JSON`
+    const propertyData = await fetchJson(
+      `${BASE_URL}/compound/cid/${cid}/property/MolecularFormula,CanonicalSMILES,ConnectivitySMILES,IUPACName/JSON`
     );
+    const property = propertyData.PropertyTable.Properties[0];
 
-    const property =
-      propertyResponse.data.PropertyTable.Properties[0];
-
-    // STEP 3: Get Synonyms
     let synonyms: string[] = [];
-
     try {
-      const synonymResponse = await axios.get(
+      const synonymData = await fetchJson(
         `${BASE_URL}/compound/cid/${cid}/synonyms/JSON`
       );
-
-      synonyms =
-        synonymResponse.data.InformationList.Information[0]
-          ?.Synonym ?? [];
+      synonyms = synonymData.InformationList.Information[0]?.Synonym ?? [];
     } catch {
       synonyms = [];
     }
 
     const commonName =
       synonyms.find(
-        (s) =>
-          /^[A-Za-z\s-]{4,25}$/.test(s) &&
-          !/\d/.test(s)
+        (s) => /^[A-Za-z\s-]{4,25}$/.test(s) && !/\d/.test(s)
       ) || property.IUPACName;
 
     return {
       cid,
       name: commonName,
       molecularFormula: property.MolecularFormula,
-
       canonicalSmiles:
         property.CanonicalSMILES?.trim() ||
+        property.ConnectivitySMILES?.trim() ||
         smiles,
-
       synonyms,
     };
   } catch {

@@ -2,7 +2,7 @@
 
 import NextLink from "next/link";
 import { useRef, useState } from "react";
-import { ADMEResult, calculateLipinski, LipinskiResult, predictADME } from "@/lib/chemistry";
+import { ADMEResult, calculateLipinski, EXAMPLE_SMILES, LipinskiResult, predictADME, validateSmiles } from "@/lib/chemistry";
 
 // ─── TOP LEVEL COMPONENTS (outside main page function to hold state/focus) ────
 
@@ -81,13 +81,6 @@ function CheckBadge({ pass }: { pass: boolean }) {
   );
 }
 
-const EXAMPLE_SMILES = [
-  { name: "Aspirin", smiles: "CC(=O)Oc1ccccc1C(=O)O" },
-  { name: "Caffeine", smiles: "Cn1cnc2c1c(=O)n(C)c(=O)n2C" },
-  { name: "Ibuprofen", smiles: "CC(C)Cc1ccc(cc1)C(C)C(=O)O" },
-  { name: "Paracetamol", smiles: "CC(=O)Nc1ccc(O)cc1" },
-];
-
 export default function DrugScreeningPage() {
   const [smilesInput, setSmilesInput] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
@@ -102,8 +95,12 @@ export default function DrugScreeningPage() {
   const resultsRef = useRef<HTMLDivElement>(null);
 
   function handleAnalyze() {
+    const validation = validateSmiles(smilesInput);
+    if (!validation.valid) {
+      setError(validation.error || "Please enter a valid SMILES string.");
+      return;
+    }
     const s = smilesInput.trim();
-    if (!s) { setError("Please enter a SMILES string."); return; }
     setError("");
     setAnalyzing(true);
     setResults(null);
@@ -193,19 +190,33 @@ export default function DrugScreeningPage() {
             <DSCardHeader title="Molecular Input" />
             <div className="p-6 sm:p-8 space-y-5">
               <div>
-                <label className="block text-xs font-semibold mb-2" style={{ color: "#94a3b8" }}>
-                  SMILES String <span style={{ color: "#06b6d4" }}>*</span>
+                <label htmlFor="smiles-input" className="block text-xs font-semibold mb-2" style={{ color: "#94a3b8" }}>
+                  SMILES String <span style={{ color: "#06b6d4" }} aria-hidden="true">*</span>
                 </label>
                 <textarea
                   id="smiles-input"
                   value={smilesInput}
-                  onChange={(e) => setSmilesInput(e.target.value)}
+                  onChange={(e) => {
+                    setSmilesInput(e.target.value);
+                    if (error) setError("");
+                  }}
+                  aria-invalid={Boolean(error)}
+                  aria-describedby={error ? "ds-smiles-error" : undefined}
                   placeholder="Enter a SMILES string, e.g. CC(=O)Oc1ccccc1C(=O)O"
                   rows={2}
-                  style={inputStyle as React.CSSProperties}
-                  onFocus={(e) => { e.currentTarget.style.borderColor = "rgba(6,182,212,0.6)"; e.currentTarget.style.boxShadow = "0 0 0 3px rgba(6,182,212,0.07)"; }}
-                  onBlur={(e) => { e.currentTarget.style.borderColor = "rgba(6,182,212,0.18)"; e.currentTarget.style.boxShadow = "none"; }}
+                  spellCheck={false}
+                  style={{
+                    ...inputStyle,
+                    borderColor: error ? "rgba(239,68,68,0.65)" : "rgba(6,182,212,0.18)",
+                  } as React.CSSProperties}
+                  onFocus={(e) => { e.currentTarget.style.borderColor = error ? "rgba(239,68,68,0.85)" : "rgba(6,182,212,0.6)"; e.currentTarget.style.boxShadow = error ? "0 0 0 3px rgba(239,68,68,0.12)" : "0 0 0 3px rgba(6,182,212,0.07)"; }}
+                  onBlur={(e) => { e.currentTarget.style.borderColor = error ? "rgba(239,68,68,0.65)" : "rgba(6,182,212,0.18)"; e.currentTarget.style.boxShadow = "none"; }}
                 />
+                {error && (
+                  <p id="ds-smiles-error" role="alert" className="mt-2 text-xs font-medium" style={{ color: "#f87171" }}>
+                    {error}
+                  </p>
+                )}
               </div>
 
               {/* Quick example chips */}
@@ -225,8 +236,8 @@ export default function DrugScreeningPage() {
               </div>
 
               <div>
-                <button onClick={handleAnalyze} disabled={analyzing}
-                  className="flex items-center gap-2 rounded-xl px-6 py-3 text-sm font-bold transition-all"
+                <button type="button" onClick={handleAnalyze} disabled={analyzing} aria-busy={analyzing}
+                  className="flex items-center gap-2 rounded-xl px-6 py-3 text-sm font-bold transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
                   style={{
                     background: analyzing ? "rgba(6,182,212,0.2)" : "linear-gradient(135deg, #06b6d4, #0ea5e9)",
                     color: analyzing ? "#64748b" : "#050d1a",
@@ -238,13 +249,6 @@ export default function DrugScreeningPage() {
                   ) : "Analyze Molecule"}
                 </button>
               </div>
-
-              {error && (
-                <div className="rounded-xl px-4 py-3 text-sm font-medium"
-                  style={{ background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", color: "#f87171" }}>
-                  {error}
-                </div>
-              )}
             </div>
           </DSCard>
 

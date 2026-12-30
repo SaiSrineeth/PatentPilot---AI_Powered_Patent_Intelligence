@@ -1,5 +1,4 @@
 import { Patent } from "@/types/patent";
-import { Compound } from "@/types/compound";
 
 const BASE_URL = "https://www.surechembl.org/api";
 
@@ -72,21 +71,15 @@ export async function searchPatents(query: string) {
   // e.g. parentheses in "COX-1 / COX-2" break SureChEMBL's Solr engine
   const safeQuery = sanitizeSolrQuery(query);
 
-  console.log("SureChEMBL URL:");
-  console.log(
-    `${BASE_URL}/search/content?query=${encodeURIComponent(
-      safeQuery
-    )}&page=1&itemsPerPage=20`
-  );
+  const url = `${BASE_URL}/search/content?query=${encodeURIComponent(
+    safeQuery
+  )}&page=1&itemsPerPage=30`;
 
-  const response = await fetch(
-    `${BASE_URL}/search/content?query=${encodeURIComponent(
-      safeQuery
-    )}&page=1&itemsPerPage=30`,
-    {
-      method: "POST",
-    }
-  );
+  console.log("SureChEMBL URL:", url);
+
+  const response = await fetch(url, {
+    method: "POST",
+  });
 
   if (!response.ok) {
     const errorText = await response.text();
